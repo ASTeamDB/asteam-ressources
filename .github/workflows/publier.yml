@@ -1,0 +1,47 @@
+# Publie le brouillon « brouillon-<tag> » en release « <tag> » : chaque fichier est vérifié par son SHA-256, la
+# release porte l'auteur du dépôt (github-actions), puis le brouillon est supprimé.
+name: Publier
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release à publier
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publier
+
+jobs:
+  publier:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Publier le brouillon
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^[a-z]+-[0-9]+(\.[0-9]+)*$ ]] || { echo "tag refusé : $TAG"; exit 1; }
+          brouillon="brouillon-$TAG"
+          id=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+                 --jq ".[] | select(.draft and .name == \"$brouillon\") | .id")
+          [ -n "$id" ] || { echo "aucun brouillon $brouillon"; exit 1; }
+          mkdir fichiers
+          gh api "repos/$GITHUB_REPOSITORY/releases/$id/assets?per_page=100" \
+            --jq '.[] | [.id, .name, .digest] | @tsv' > assets.tsv
+          while IFS=$'\t' read -r aid nom digest; do
+            [[ "$nom" =~ ^[a-z0-9][a-z0-9.-]*$ ]] || { echo "nom refusé : $nom"; exit 1; }
+            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
+              -o "fichiers/$nom" "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$aid"
+            echo "${digest#sha256:}  fichiers/$nom" | sha256sum -c -
+          done < assets.tsv
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" fichiers/* --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" fichiers/* --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes "" --target main
+          fi
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
